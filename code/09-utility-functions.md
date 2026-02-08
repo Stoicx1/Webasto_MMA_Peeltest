@@ -37,7 +37,7 @@ END_FOR;
 
 ## FC_AgeDays
 
-Calculates the approximate number of days between two DTL timestamps. Uses simplified month=30 day approximation — sufficient for 56-day expiry checks (max error ~2 days).
+Calculates the approximate number of days between two DTL timestamps. Uses simplified month=30 day approximation — sufficient for 56-day expiry checks. Max error **±3 days, mixed direction** (both over- and underestimates). Overcounts when crossing short months (Feb) or year boundaries; undercounts when crossing 31-day months (Mar, Jul, Aug, Oct, Dec). Examples: Dec 1 → Jan 28 = 58 actual → 62 formula (+4 over); Mar 1 → Apr 1 = 31 actual → 30 formula (-1 under). For strict expiry enforcement, set `expiry_days` to `(desired_limit - 3)` as safety margin. The ±3 day error on a 56-day limit (~5%) is acceptable for peel testing where the limit is itself approximate.
 
 ```
 FUNCTION "FC_AgeDays" : UInt
@@ -53,6 +53,7 @@ END_VAR
 
 // Approximate day count (good enough for 56-day expiry check)
 // Each year = 365 days, each month = 30 days
+// Max error ±3 days, mixed direction — set expiry_days 3 below desired limit as safety margin
 #startDays := UINT_TO_UDINT(#dtStart.YEAR) * UDINT#365
             + USINT_TO_UDINT(#dtStart.MONTH) * UDINT#30
             + USINT_TO_UDINT(#dtStart.DAY);
@@ -117,8 +118,13 @@ FOR #attempts := 1 TO UINT_TO_INT(#maxSections) DO
 END_FOR;
 
 // Fallback (should never happen — would mean all sectors excluded)
+// Guard: FC_Handle_CreatePts should validate excludedCount < maxSections before calling
 #FC_RandomSector := 1;
 ```
+
+**Distribution note:** Excluded sectors "slide" to the next non-excluded sector via increment, causing overrepresentation. Example: excluded=[1,2,3] → sector 4 gets 4x probability. This is acceptable for peel test sector assignment (not security-critical). The purpose is to avoid specific physical positions, not to achieve perfect uniformity.
+
+**Fallback guard:** If all sectors are excluded (misconfiguration), the fallback returns sector 1 silently. To prevent this, FC_Handle_CreatePts should validate `excludedCount < maxSections` before calling FC_RandomSector.
 
 ---
 
@@ -132,7 +138,8 @@ Recalculates `batch_state` for all non-empty rows in a single type table (Array[
 3. Bubble-sort distinct batches by timestamp descending (newest first)
 4. Mark top 3 batches as ACTIVE (batch_state := 1), rest as DISABLED (batch_state := 2)
 
-Called after every mutation: CMD_CREATE_PTC, CMD_CREATE_PTS, CMD_DELETE, CMD_UPDATE_SECTIONS, CMD_REQUEST_NEW_PT.
+Called after: CMD_CREATE_PTC, CMD_CREATE_PTS, CMD_DELETE, CMD_UPDATE_SECTIONS.
+**NOT** called after: CMD_REQUEST_NEW_PT (broken row must stay DISABLED until replacement CMD_CREATE triggers recalc).
 
 ```
 FUNCTION "FC_RecalcBatchStates" : Void

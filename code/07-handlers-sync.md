@@ -18,12 +18,14 @@ VAR_IN_OUT
     respStr         : "UDT_PT_Cmd_Payload";
     batch_FA020     : String;
     batch_FA130     : String;
+    type_FA020      : String;
     ptRequestActive : Bool;
     pendingReq      : "UDT_PT_PendingRequest";
 END_VAR
 
-// Store FA020's current batch
+// Store FA020's current batch and type
 #batch_FA020 := #reqStr.sPayload1;
+#type_FA020 := #reqCmd.pt_type;
 
 // Build response with FA130 state
 #respCmd.status := 0;
@@ -39,6 +41,7 @@ IF #pendingReq.active THEN
     #respCmd.nPayload1 := #respCmd.nPayload1 OR 16#0002;
     #respCmd.nPayload2 := USINT_TO_UDINT(#pendingReq.pt_variant);
     #respCmd.pt_type := #pendingReq.pt_type;
+    #respStr.sPayload2 := #pendingReq.batch_string;  // Pending batch for FA020 to match
 END_IF;
 
 // Always return FA130's batch so FA020 can see it
@@ -60,11 +63,13 @@ VAR_IN_OUT
     respStr         : "UDT_PT_Cmd_Payload";
     batch_FA130     : String;
     batch_FA020     : String;
+    type_FA130      : String;
     ptRequestActive : Bool;
 END_VAR
 
-// Store FA130's current batch
+// Store FA130's current batch and type
 #batch_FA130 := #reqStr.sPayload1;
+#type_FA130 := #reqCmd.pt_type;
 
 // Store pt_request_active flag (Bit0 of nPayload1)
 #ptRequestActive := (#reqCmd.nPayload1 AND 16#0001) <> 0;

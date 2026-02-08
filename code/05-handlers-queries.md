@@ -18,6 +18,9 @@ VAR_IN_OUT
     respStr : "UDT_PT_Cmd_Payload";
     table   : Array[1..14] of "UDT_PT_TableRow";
 END_VAR
+VAR_INPUT
+    typeConfig : "UDT_PT_Config";   // Per-type settings (expiry_days, etc.)
+END_VAR
 VAR_TEMP
     i : Int;
     idx : Int;
@@ -57,7 +60,7 @@ END_IF;
 
 // Build status flags
 #flags := 0;
-IF #ageDays > 56 THEN
+IF #ageDays > #typeConfig.expiry_days THEN
     #flags := #flags OR 16#0001;  // Bit0: expired
 END_IF;
 IF #table[#idx].pt_variant = 2
@@ -251,12 +254,7 @@ IF #idx = 0 THEN
     RETURN;
 END_IF;
 
-IF #table[#idx].pt_variant <> 2 THEN
-    #respCmd.status := 2;
-    #respCmd.error_code := 11;  // INVALID_VARIANT (not PTs)
-    #respStr.sMessage := 'INVALID_VARIANT';
-    RETURN;
-END_IF;
+// (removed — redundant variant check; search above already filters by pt_variant=2)
 
 // Response — read-only, no increment
 #respCmd.pt_id := #table[#idx].pt_id;

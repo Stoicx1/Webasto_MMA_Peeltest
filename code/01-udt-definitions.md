@@ -85,11 +85,13 @@ END_TYPE
 One row of a per-type peel test table. Each type table holds up to 14 rows (7 batches x 2 variants).
 
 **Batch state model:** `batch_state` replaces the old `active : Bool` field.
-- **0 = EMPTY** — slot is free (no data or deleted)
-- **1 = ACTIVE** — among the 3 newest batches, usable at FA130 (CMD_UPDATE_SECTIONS allowed)
-- **2 = DISABLED** — kept for traceability, but CMD_UPDATE_SECTIONS rejected (error 13 PT_DISABLED)
+- **0 = EMPTY** — Slot is free. Only set by eviction (8th batch) or creation overwrite of a DISABLED row.
+- **1 = ACTIVE** — Among the 3 newest batches, usable at FA130 (CMD_UPDATE_SECTIONS allowed).
+- **2 = DISABLED** — Kept for traceability (old batch, disposed, or broken). CMD_UPDATE_SECTIONS rejected (error 13 PT_DISABLED). Creation handlers may overwrite DISABLED rows of the same batch.
 
-After every table mutation, `FC_RecalcBatchStates` reassigns states: the 3 newest batches (by `batch_last_used_ts`) become ACTIVE, all others become DISABLED.
+`FC_RecalcBatchStates` reassigns states: the 3 newest batches (by `batch_last_used_ts`) become ACTIVE, all others become DISABLED.
+Called after: CMD_CREATE_PTC, CMD_CREATE_PTS, CMD_DELETE, CMD_UPDATE_SECTIONS.
+**NOT** called after: CMD_REQUEST_NEW_PT (broken row must stay DISABLED until replacement CMD_CREATE triggers recalc).
 
 ```
 TYPE "UDT_PT_TableRow"
@@ -193,4 +195,40 @@ VERSION : '1.0'
         created_ts     : DTL;         // When request was created
     END_STRUCT;
 END_TYPE
+```
+
+**Single-pendingReq constraint:** Only ONE pending request is supported at a time. FC_Handle_RequestNewPt rejects a new request (error 14, ERR_PENDING_ALREADY_ACTIVE) if a pending for a *different* type+variant is already active. Same type+variant re-request is allowed (idempotent overwrite). HMI should inform operator: "Wait for current pending to be fulfilled." Future upgrade path: `Array[1..4] of UDT_PT_PendingRequest`.
+
+---
+
+## Retention Strategy
+
+Data that must survive a PLC power cycle:
+
+| Data Block | Member(s) | Retention | Notes |
+|------------|-----------|-----------|-------|
+| DB_PT_Table [DB153] | All type tables | **RETAIN** | Core peel test data, must persist |
+| FB_PT_Server instance DB | `nextPtId` | **RETAIN** | Must be monotonically increasing |
+| FB_PT_Server instance DB | `batch_FA020`, `batch_FA130` | **RETAIN** | Re-synced quickly via CMD_SYNC_BATCH, but retaining avoids brief mismatch window |
+| FB_PT_Server instance DB | `pendingReq` | **RETAIN** | In-flight glass breakage request must survive power cycle |
+| DB_PT_Temp | `GlobalCycleCount` | Non-retentive | Used only for PRNG seed, OK to reset |
+
+**OB100 Startup Logic (safety net):**
+
+Even with RETAIN, compute `nextPtId` on startup as a safety net against instance DB retention failure:
+
+```
+// OB100 — Startup
+// Scan all type tables, find max pt_id, set nextPtId := max + 1
+// This ensures nextPtId is always valid even if FB instance DB retention fails
+#maxPtId := 0;
+// For each type table (CASE routing, same as dispatcher):
+FOR #i := 1 TO 14 DO
+    IF <table>[#i].batch_state <> 0
+       AND <table>[#i].pt_id > #maxPtId THEN
+        #maxPtId := <table>[#i].pt_id;
+    END_IF;
+END_FOR;
+// ... repeat for all type tables ...
+"DB_PT_Server".nextPtId := #maxPtId + 1;
 ```

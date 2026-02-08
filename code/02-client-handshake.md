@@ -79,7 +79,7 @@ VAR
     state        : Int;           // 0=IDLE, 1=SEND, 2=WAIT, 3=DONE, 4=ERROR
     lastToggle   : Bool;
     retryCount   : USInt;
-    timerStart   : UDInt;         // Cycle timestamp
+    waitTimer    : TON;           // Real-time timeout (replaces cycle-count approach)
     reqToggle    : Bool;
 END_VAR
 VAR_IN_OUT
@@ -129,11 +129,14 @@ CASE #state OF
         #reqToggle := NOT #reqToggle;
         #ioReqCmd.toggle := #reqToggle;
 
-        // Start timeout
-        #timerStart := "DB_PT_Temp".GlobalCycleCount;  // or runtime clock
+        // Reset timeout timer (will start running in WAIT_ACK state)
+        #waitTimer(IN := FALSE, PT := UDINT_TO_TIME(#i_TimeoutMs));
         #state := 2;
 
     2: // WAIT_ACK — poll for ACK_TOGGLE match
+        // Run TON timer (real-time, not cycle-count)
+        #waitTimer(IN := TRUE, PT := UDINT_TO_TIME(#i_TimeoutMs));
+
         IF #ioRespCmd.toggle = #reqToggle
            AND #ioRespCmd.req_id = #i_ReqCmd.req_id THEN
             // Response received and matches — snapshot both areas
@@ -142,11 +145,11 @@ CASE #state OF
             #o_Done := TRUE;
             #o_Busy := FALSE;
             #state := 0; // back to IDLE
-        ELSIF ("DB_PT_Temp".GlobalCycleCount - #timerStart) > #i_TimeoutMs THEN
-            // Timeout
+        ELSIF #waitTimer.Q THEN
+            // Real timeout reached
             #retryCount := #retryCount + 1;
             IF #retryCount < #i_MaxRetries THEN
-                #state := 1; // retry SEND
+                #state := 1; // retry SEND (timer will be reset there)
             ELSE
                 #o_Error := TRUE;
                 #o_Busy := FALSE;

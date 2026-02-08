@@ -7,7 +7,7 @@
 
 ## FC_Handle_CreatePtc (cmd_id = 1)
 
-Create new PTc entry. Validates batch match, checks duplicates, evicts oldest batch if 7 already exist (8th batch rule), auto-clears pending request. Table is already type-specific (dispatcher resolved type index).
+Create new PTc entry. Validates batch match, checks duplicates (only ACTIVE PTc is a duplicate — DISABLED PTc is overwritten), evicts oldest batch if 7 already exist (8th batch rule), auto-clears pending request. Table is already type-specific (dispatcher resolved type index).
 
 ```
 FUNCTION "FC_Handle_CreatePtc" : Void
@@ -26,12 +26,17 @@ VAR_INPUT
 END_VAR
 VAR_TEMP
     i : Int;
+    j : Int;
     batchCount : Int;
-    oldestIdx : Int;
-    oldestTs : DTL;
+    oldestBatchIdx : Int;
     emptyIdx : Int;
+    overwriteIdx : Int;
     nowTs : DTL;
     retval : Int;
+    found : Bool;
+    // Temp arrays for distinct batch tracking (same pattern as FC_RecalcBatchStates)
+    batchStrs : Array[1..7] of String[100];
+    batchMaxTs : Array[1..7] of DTL;
 END_VAR
 
 // Read system time once
@@ -45,50 +50,76 @@ IF #batch_FA020 <> #batch_FA130 THEN
     RETURN;
 END_IF;
 
-// Step 2: Check no duplicate PTc for this batch (table is already type-specific)
+// Step 2: Check for existing PTc for this batch (table is already type-specific)
+// Only ACTIVE PTc is a genuine duplicate. DISABLED PTc can be overwritten.
+#overwriteIdx := 0;
 FOR #i := 1 TO 14 DO
     IF #table[#i].batch_state <> 0
        AND #table[#i].pt_variant = 1  // PTc
        AND #table[#i].batch_string = #reqStr.sPayload1 THEN
-        #respCmd.status := 2;
-        #respCmd.error_code := 5;  // PTC_ALREADY_EXISTS
-        #respCmd.pt_id := #table[#i].pt_id;
-        #respStr.sMessage := 'PTC_ALREADY_EXISTS';
-        RETURN;
+        IF #table[#i].batch_state = 1 THEN
+            // ACTIVE PTc exists — genuine duplicate
+            #respCmd.status := 2;
+            #respCmd.error_code := 5;  // PTC_ALREADY_EXISTS
+            #respCmd.pt_id := #table[#i].pt_id;
+            #respStr.sMessage := 'PTC_ALREADY_EXISTS';
+            RETURN;
+        ELSE
+            // DISABLED PTc — overwrite candidate (disposed/broken/old)
+            #overwriteIdx := #i;
+        END_IF;
     END_IF;
 END_FOR;
 
-// Step 3: Count distinct batches, find oldest
-#batchCount := 0;  // distinct batch counter
-#oldestTs := DTL#2099-12-31-23:59:59.0;
-#oldestIdx := 0;
+// Step 3: Count DISTINCT batches and find oldest batch by max-ts
+// Uses batch_string (not pt_variant) to count — handles orphan PTs correctly
+// (If a PTc was deleted but its PTs remains, that batch is still counted)
+#batchCount := 0;
 #emptyIdx := 0;
+
 FOR #i := 1 TO 14 DO
     IF #table[#i].batch_state <> 0 THEN
-        // Count as new batch only if PTc (each batch has exactly one PTc)
-        IF #table[#i].pt_variant = 1 THEN
+        // Check if this batch_string is already collected
+        #found := FALSE;
+        FOR #j := 1 TO #batchCount DO
+            IF #batchStrs[#j] = #table[#i].batch_string THEN
+                #found := TRUE;
+                // Update max timestamp for this batch
+                IF #table[#i].batch_last_used_ts > #batchMaxTs[#j] THEN
+                    #batchMaxTs[#j] := #table[#i].batch_last_used_ts;
+                END_IF;
+                EXIT;
+            END_IF;
+        END_FOR;
+        IF NOT #found AND #batchCount < 7 THEN
             #batchCount := #batchCount + 1;
+            #batchStrs[#batchCount] := #table[#i].batch_string;
+            #batchMaxTs[#batchCount] := #table[#i].batch_last_used_ts;
         END_IF;
-        IF #table[#i].batch_last_used_ts < #oldestTs THEN
-            #oldestTs := #table[#i].batch_last_used_ts;
-            #oldestIdx := #i;
-        END_IF;
-    ELSIF #table[#i].batch_state = 0 AND #emptyIdx = 0 THEN
+    ELSIF #emptyIdx = 0 THEN
         #emptyIdx := #i;
     END_IF;
 END_FOR;
 
-// Step 4: Evict oldest batch if already 7 batches present (8th batch rule)
+// Step 4: Evict batch with lowest max-ts if already 7 batches present (8th batch rule)
 IF #batchCount >= 7 THEN
-    // Find and clear all rows with oldest batch (both PTc + PTs)
-    FOR #i := 1 TO 14 DO
-        IF #table[#i].batch_state <> 0
-           AND #table[#i].batch_string = #table[#oldestIdx].batch_string THEN
-            #table[#i].batch_state := 0;  // EMPTY
-            #respCmd.nPayload1 := #table[#i].pt_id;  // report evicted
+    // Find oldest batch (lowest max timestamp across its rows)
+    #oldestBatchIdx := 1;
+    FOR #j := 2 TO #batchCount DO
+        IF #batchMaxTs[#j] < #batchMaxTs[#oldestBatchIdx] THEN
+            #oldestBatchIdx := #j;
         END_IF;
     END_FOR;
-    // Find new empty slot
+    // Clear ALL rows matching oldest batch (both PTc + PTs)
+    #respCmd.nPayload1 := 0;  // will hold last evicted pt_id (for logging)
+    FOR #i := 1 TO 14 DO
+        IF #table[#i].batch_state <> 0
+           AND #table[#i].batch_string = #batchStrs[#oldestBatchIdx] THEN
+            #table[#i].batch_state := 0;  // EMPTY
+            #respCmd.nPayload1 := #table[#i].pt_id;  // report last evicted
+        END_IF;
+    END_FOR;
+    // Find new empty slot after eviction
     #emptyIdx := 0;
     FOR #i := 1 TO 14 DO
         IF #table[#i].batch_state = 0 THEN
@@ -98,8 +129,10 @@ IF #batchCount >= 7 THEN
     END_FOR;
 END_IF;
 
-// Step 5: Insert new PTc row
-IF #emptyIdx = 0 THEN
+// Step 5: Select slot — overwrite DISABLED PTc if found, otherwise use empty slot
+IF #overwriteIdx > 0 THEN
+    #emptyIdx := #overwriteIdx;  // Reuse existing slot (DISABLED PTc, same batch)
+ELSIF #emptyIdx = 0 THEN
     #respCmd.status := 2;
     #respCmd.error_code := 99;  // TABLE_FULL (should not happen)
     #respStr.sMessage := 'TABLE_FULL';
@@ -141,7 +174,7 @@ END_IF;
 
 ## FC_Handle_CreatePts (cmd_id = 2)
 
-Create new PTs entry. Requires PTc to already exist. Generates random start sector, auto-clears pending request. Table and typeConfig are already type-specific (dispatcher resolved type index).
+Create new PTs entry. Requires ACTIVE PTc to already exist (DISABLED PTc does not satisfy prerequisite). Checks duplicates: ACTIVE PTs is a duplicate (unless pending replacement), DISABLED PTs is overwritten. Generates random start sector, auto-clears pending request. Table and typeConfig are already type-specific (dispatcher resolved type index).
 
 ```
 FUNCTION "FC_Handle_CreatePts" : Void
@@ -162,6 +195,7 @@ END_VAR
 VAR_TEMP
     i : Int;
     emptyIdx : Int;
+    overwriteIdx : Int;
     ptcFound : Bool;
     startSector : UInt;
     maxSect : UInt;
@@ -180,11 +214,12 @@ IF #batch_FA020 <> #batch_FA130 THEN
     RETURN;
 END_IF;
 
-// Step 2: PTc must exist for this batch (table is already type-specific)
+// Step 2: ACTIVE PTc must exist for this batch (table is already type-specific)
+// Only ACTIVE (batch_state=1) counts — DISABLED PTc does not satisfy prerequisite
 #ptcFound := FALSE;
 FOR #i := 1 TO 14 DO
-    IF #table[#i].batch_state <> 0
-       AND #table[#i].pt_variant = 1  // PTc
+    IF #table[#i].batch_state = 1      // Only ACTIVE PTc counts
+       AND #table[#i].pt_variant = 1   // PTc
        AND #table[#i].batch_string = #reqStr.sPayload1 THEN
         #ptcFound := TRUE;
         EXIT;
@@ -197,16 +232,33 @@ IF NOT #ptcFound THEN
     RETURN;
 END_IF;
 
-// Step 3: Check no duplicate PTs for this batch
+// Step 3: Check for existing PTs for this batch — overwrite-aware
+// ACTIVE PTs: reject (unless pending replacement). DISABLED PTs: always overwrite.
+#overwriteIdx := 0;
 FOR #i := 1 TO 14 DO
     IF #table[#i].batch_state <> 0
        AND #table[#i].pt_variant = 2  // PTs
        AND #table[#i].batch_string = #reqStr.sPayload1 THEN
-        #respCmd.status := 2;
-        #respCmd.error_code := 6;  // PTS_ALREADY_EXISTS
-        #respCmd.pt_id := #table[#i].pt_id;
-        #respStr.sMessage := 'PTS_ALREADY_EXISTS';
-        RETURN;
+        IF #table[#i].batch_state = 1 THEN
+            // ACTIVE PTs exists — is this a pending replacement?
+            IF #pendingReq.active
+               AND #pendingReq.pt_variant = 2
+               AND #pendingReq.pt_type = #reqCmd.pt_type
+               AND #pendingReq.batch_string = #reqStr.sPayload1 THEN
+                #overwriteIdx := #i;  // Replacement: overwrite this row
+            ELSE
+                // Genuine duplicate — reject
+                #respCmd.status := 2;
+                #respCmd.error_code := 6;  // PTS_ALREADY_EXISTS
+                #respCmd.pt_id := #table[#i].pt_id;
+                #respStr.sMessage := 'PTS_ALREADY_EXISTS';
+                RETURN;
+            END_IF;
+        ELSE
+            // DISABLED PTs — always overwrite (disposed/broken/old)
+            #overwriteIdx := #i;
+        END_IF;
+        EXIT;
     END_IF;
 END_FOR;
 
@@ -219,19 +271,24 @@ END_FOR;
     excludedSectors := #typeConfig.excluded_sectors,
     excludedCount := #typeConfig.excluded_count);
 
-// Step 6: Find empty slot
-#emptyIdx := 0;
-FOR #i := 1 TO 14 DO
-    IF #table[#i].batch_state = 0 THEN
-        #emptyIdx := #i;
-        EXIT;
+// Step 6: Select slot — use overwriteIdx if set, otherwise find EMPTY
+IF #overwriteIdx > 0 THEN
+    #emptyIdx := #overwriteIdx;  // Reuse existing slot (DISABLED or pending-replaced PTs)
+ELSE
+    // Find empty slot (unchanged logic)
+    #emptyIdx := 0;
+    FOR #i := 1 TO 14 DO
+        IF #table[#i].batch_state = 0 THEN
+            #emptyIdx := #i;
+            EXIT;
+        END_IF;
+    END_FOR;
+    IF #emptyIdx = 0 THEN
+        #respCmd.status := 2;
+        #respCmd.error_code := 99;  // TABLE_FULL
+        #respStr.sMessage := 'TABLE_FULL';
+        RETURN;
     END_IF;
-END_FOR;
-IF #emptyIdx = 0 THEN
-    #respCmd.status := 2;
-    #respCmd.error_code := 99;  // TABLE_FULL
-    #respStr.sMessage := 'TABLE_FULL';
-    RETURN;
 END_IF;
 
 // Step 7: Insert PTs row

@@ -12,7 +12,7 @@ TIA Portal SCL (Structured Control Language) project for extending the MMA produ
 
 - **PTc (Peeltest completely)** - Full roof build, once per new glass batch
 - **PTs (Peeltest per section)** - Sectioned testing, same roof reused across cycles
-- **Batch tracking** - Last 3 batches stored per type, managed in FA20
+- **Batch tracking** - Last 7 batches per type (3 ACTIVE + 4 DISABLED), managed centrally in FAA1
 - **Section management** - Random start sector, sequential usage, wrap-around logic
 
 ## Critical Stations

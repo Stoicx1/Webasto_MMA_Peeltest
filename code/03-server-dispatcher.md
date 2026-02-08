@@ -130,7 +130,8 @@ CASE #reqCmd.cmd_id OF
                               reqStr := #reqStr,
                               respCmd := #respCmd,
                               respStr := #respStr,
-                              table := #table);
+                              table := #table,
+                              typeConfig := #typeConfig);
     6:  // CMD_QUERY_BY_BATCH
         "FC_Handle_QueryByBatch"(reqCmd := #reqCmd,
                                  reqStr := #reqStr,
@@ -142,7 +143,8 @@ CASE #reqCmd.cmd_id OF
                                    reqStr := #reqStr,
                                    respCmd := #respCmd,
                                    respStr := #respStr,
-                                   table := #table);
+                                   table := #table,
+                                   typeConfig := #typeConfig);
     8:  // CMD_GET_DETAIL_SECTIONS
         "FC_Handle_GetDetailSections"(reqCmd := #reqCmd,
                                       reqStr := #reqStr,
@@ -153,6 +155,7 @@ CASE #reqCmd.cmd_id OF
         "FC_Handle_RequestNewPt"(reqCmd := #reqCmd,
                                  reqStr := #reqStr,
                                  respCmd := #respCmd,
+                                 respStr := #respStr,
                                  table := #table,
                                  batch_FA020 := #batch_FA020,
                                  pendingReq := #pendingReq);
@@ -184,11 +187,15 @@ END_VAR
 VAR
     lastToggle_FA020 : Bool;
     lastToggle_FA130 : Bool;
+    lastReqId_FA020  : UDInt;   // Last processed req_id from FA020 (dedup)
+    lastReqId_FA130  : UDInt;   // Last processed req_id from FA130 (dedup)
     // NO ptTables array — tables live in DB_PT_Table [DB153] as named members
     nextPtId   : UDInt := 1;
     // Sync state
     batch_FA020     : String[100];
     batch_FA130     : String[100];
+    type_FA020      : String[18];
+    type_FA130      : String[18];
     ptRequestActive : Bool;
     // Pending requests
     pendingReq      : "UDT_PT_PendingRequest";
@@ -205,6 +212,26 @@ END_VAR
 IF #ioReqCmd_FA020.toggle <> #lastToggle_FA020 THEN
     #lastToggle_FA020 := #ioReqCmd_FA020.toggle;
 
+    // Dedup: if same req_id as last processed, skip processing and re-ACK.
+    // Response area still has previous result (not cleared), so client gets correct data.
+    IF #ioReqCmd_FA020.req_id = #lastReqId_FA020 THEN
+        GOTO FA020_ACK;
+    END_IF;
+    #lastReqId_FA020 := #ioReqCmd_FA020.req_id;
+
+    // Clear response fields to prevent stale data from previous commands
+    #ioRespCmd_FA020.status := 0;
+    #ioRespCmd_FA020.error_code := 0;
+    #ioRespCmd_FA020.pt_id := 0;
+    #ioRespCmd_FA020.pt_variant := 0;
+    #ioRespCmd_FA020.nPayload1 := 0;
+    #ioRespCmd_FA020.nPayload2 := 0;
+    #ioRespCmd_FA020.nPayload3 := 0;
+    #ioRespCmd_FA020.pt_type := '';
+    #ioRespStr_FA020.sPayload1 := '';
+    #ioRespStr_FA020.sPayload2 := '';
+    #ioRespStr_FA020.sMessage := '';
+
     // Handle commands that don't need a type table
     IF #ioReqCmd_FA020.cmd_id = 10 THEN  // CMD_SYNC_BATCH
         "FC_Handle_SyncBatch_FA020"(reqCmd := #ioReqCmd_FA020,
@@ -213,6 +240,7 @@ IF #ioReqCmd_FA020.toggle <> #lastToggle_FA020 THEN
                                     respStr := #ioRespStr_FA020,
                                     batch_FA020 := #batch_FA020,
                                     batch_FA130 := #batch_FA130,
+                                    type_FA020 := #type_FA020,
                                     ptRequestActive := #ptRequestActive,
                                     pendingReq := #pendingReq);
         GOTO FA020_ACK;
@@ -291,6 +319,11 @@ IF #ioReqCmd_FA020.toggle <> #lastToggle_FA020 THEN
                 pendingReq := #pendingReq, nextPtId := #nextPtId,
                 batch_FA020 := #batch_FA020, batch_FA130 := #batch_FA130,
                 typeConfig := #typeConfig[4]);
+        ELSE
+            // Type index valid but no CASE branch — configuration error
+            #ioRespCmd_FA020.status := 2;
+            #ioRespCmd_FA020.error_code := 12;  // ERR_INVALID_TYPE
+            #ioRespStr_FA020.sMessage := 'INVALID_TYPE';
     END_CASE;
 
     FA020_ACK:
@@ -306,6 +339,26 @@ END_IF;
 IF #ioReqCmd_FA130.toggle <> #lastToggle_FA130 THEN
     #lastToggle_FA130 := #ioReqCmd_FA130.toggle;
 
+    // Dedup: if same req_id as last processed, skip processing and re-ACK.
+    // Response area still has previous result (not cleared), so client gets correct data.
+    IF #ioReqCmd_FA130.req_id = #lastReqId_FA130 THEN
+        GOTO FA130_ACK;
+    END_IF;
+    #lastReqId_FA130 := #ioReqCmd_FA130.req_id;
+
+    // Clear response fields to prevent stale data from previous commands
+    #ioRespCmd_FA130.status := 0;
+    #ioRespCmd_FA130.error_code := 0;
+    #ioRespCmd_FA130.pt_id := 0;
+    #ioRespCmd_FA130.pt_variant := 0;
+    #ioRespCmd_FA130.nPayload1 := 0;
+    #ioRespCmd_FA130.nPayload2 := 0;
+    #ioRespCmd_FA130.nPayload3 := 0;
+    #ioRespCmd_FA130.pt_type := '';
+    #ioRespStr_FA130.sPayload1 := '';
+    #ioRespStr_FA130.sPayload2 := '';
+    #ioRespStr_FA130.sMessage := '';
+
     // Handle commands that don't need a type table
     IF #ioReqCmd_FA130.cmd_id = 10 THEN  // CMD_SYNC_BATCH
         "FC_Handle_SyncBatch_FA130"(reqCmd := #ioReqCmd_FA130,
@@ -314,6 +367,7 @@ IF #ioReqCmd_FA130.toggle <> #lastToggle_FA130 THEN
                                     respStr := #ioRespStr_FA130,
                                     batch_FA130 := #batch_FA130,
                                     batch_FA020 := #batch_FA020,
+                                    type_FA130 := #type_FA130,
                                     ptRequestActive := #ptRequestActive);
         GOTO FA130_ACK;
     END_IF;
@@ -391,6 +445,11 @@ IF #ioReqCmd_FA130.toggle <> #lastToggle_FA130 THEN
                 pendingReq := #pendingReq, nextPtId := #nextPtId,
                 batch_FA020 := #batch_FA020, batch_FA130 := #batch_FA130,
                 typeConfig := #typeConfig[4]);
+        ELSE
+            // Type index valid but no CASE branch — configuration error
+            #ioRespCmd_FA130.status := 2;
+            #ioRespCmd_FA130.error_code := 12;  // ERR_INVALID_TYPE
+            #ioRespStr_FA130.sMessage := 'INVALID_TYPE';
     END_CASE;
 
     FA130_ACK:
@@ -398,6 +457,24 @@ IF #ioReqCmd_FA130.toggle <> #lastToggle_FA130 THEN
     #ioRespCmd_FA130.cmd_id := #ioReqCmd_FA130.cmd_id;
     #ioRespCmd_FA130.toggle := #ioReqCmd_FA130.toggle;  // ACK toggle LAST
 END_IF;
+```
+
+---
+
+## OB100 Startup — Toggle Synchronization
+
+After a power cycle, `lastToggle_FA020` and `lastToggle_FA130` reset to FALSE (non-retentive FB VAR). If a client's toggle was TRUE before the power cycle, the server would see a "change" on first scan and process the stale coupler buffer.
+
+**Fix:** In OB100, read the current toggle values from the coupler and initialize lastToggle to match, so no false trigger occurs.
+
+```
+// OB100 — Startup block (runs once before OB1)
+// Initialize toggle state to match current coupler values
+// This prevents processing stale coupler data after power cycle
+"DB_PT_Server".lastToggle_FA020 := <ioReqCmd_FA020>.toggle;
+"DB_PT_Server".lastToggle_FA130 := <ioReqCmd_FA130>.toggle;
+
+// Also recompute nextPtId from tables (safety net — see 01-udt-definitions.md Retention)
 ```
 
 ---

@@ -46,12 +46,12 @@
 
 ## Batch Management
 
-- Last 3 batches stored per type in FAA1 table
-- When 4th batch arrives → FAA1 auto-evicts oldest (by `batch_last_used` timestamp)
+- Last 7 batches stored per type in FAA1 table (3 ACTIVE + 4 DISABLED for traceability)
+- When 8th batch arrives → FAA1 auto-evicts oldest (by max `batch_last_used_ts` across all rows of that batch)
 - Eviction deletes BOTH PTc and PTs for the old batch
 - PTs entry only created when PTc already exists for that batch
-- Entries older than 56 days auto-flagged for disposal
-- Max table size: 36 rows (3 batches x 2 modes x 6 type-variants)
+- Entries older than 56 days (configurable per type) are REJECTED on use (PT_EXPIRED); FA130 HMI prompts disposal, operator confirms, FA130 sends CMD_DELETE
+- Max table size: 14 rows per type (7 batches x 2 variants), across 4 types (12 planned)
 
 ---
 
@@ -98,7 +98,7 @@ On CMD_CREATE_PTS:
   usage_count = 0
 
 On CMD_UPDATE_SECTIONS:
-  IF age > 56 days → REJECT (ERR_PT_EXPIRED)
+  IF age > expiry_days (configurable per type) → REJECT (ERR_PT_EXPIRED)
   IF usage_count >= max_sections → REJECT (ERR_PT_OVERUSED)
   usage_count += 1
   current_section = start_sector + usage_count - 1
@@ -121,13 +121,15 @@ On CMD_UPDATE_SECTIONS:
 ## Pending Request Flow (Glass Breakage)
 
 1. Glass breaks in FA105 → operator presses "Request new PTs/PTc" at FA130 HMI
-2. FA130 sends CMD_REQUEST_NEW_PT to FAA1 (variant, type, batch)
-3. FAA1 compares batches:
-   - Match → stores pending request
-   - Mismatch → deletes old entry, no pending created
-4. FA020's next CMD_SYNC_BATCH response includes: `pending_request=1`, variant, type, batch
-5. FA020 creates the PT (normal flow: MES prints label, scan, CMD_CREATE)
-6. Pending auto-cleared when matching PTc/PTs created in table
+2. FA130 sends CMD_REQUEST_NEW_PT to FAA1 (variant, type, broken_pt_id, FA130's current batch)
+3. **Guard:** If a different type+variant pending is already active → reject (error 14). Same type+variant is allowed (idempotent overwrite).
+4. **Delete broken PT** by pt_id (NOT by batch string) — handles case where broken PT's batch differs from current Hexin batch
+5. FAA1 compares FA020 batch with FA130 batch:
+   - Match → stores pending request (replacement will use current batch)
+   - Mismatch → no pending created (FA020 can't produce FA130's batch)
+6. FA020's next CMD_SYNC_BATCH response includes: `pending_request=1`, variant, type, batch
+7. FA020 creates the PT (normal flow: MES prints label, scan, CMD_CREATE)
+8. Pending auto-cleared when matching PTc/PTs created in table
 
 ---
 
@@ -153,8 +155,8 @@ TIMEOUT: If no ACK after N cycles → retry or alarm
 ## Mailbox Structure Size
 
 ```
-Request:  ~430 bytes (BOOL + USINT*3 + UDINT*5 + WORD + String[18] + 3×String[128] + 3×UINT)
-Response: ~420 bytes (BOOL + USINT*2 + UDINT*4 + UINT*4 + 3×String[128])
+Per direction: Area 1 = 64 bytes (UDT_PT_Cmd), Area 2 = 253 bytes (UDT_PT_Cmd_Payload).
+Total per coupler: 634 bytes/cycle (2 areas × 2 directions × ~159 avg bytes).
 ```
 
-Requires PROFINET or S7 native coupler (512+ byte transfer areas).
+Requires PROFINET or S7 native coupler with 4 transfer areas per coupler.

@@ -108,7 +108,7 @@ Create new PTs (Peeltest per section) entry. FAA1 generates random start sector.
 
 ### CMD_DELETE (cmd_id = 3)
 
-Delete a PT entry from FAA1 table by composite key (pt_type + pt_variant + batch_string).
+Disable a PT entry in FAA1 table by composite key (pt_type + pt_variant + batch_string). Sets batch_state=2 (DISABLED) for traceability — only eviction (8th batch) truly frees slots.
 
 **Who sends:** FA020 or FA130
 **When:** Disposal confirmed by operator, or batch mismatch on glass breakage.
@@ -121,10 +121,10 @@ Delete a PT entry from FAA1 table by composite key (pt_type + pt_variant + batch
 
 | Area | Response Field | Content |
 |------|----------------|---------|
-| Cmd | pt_id | ID of deleted entry (for logging) |
-| Cmd | status | 0=deleted, 2=not found |
+| Cmd | pt_id | ID of disabled entry (for logging) |
+| Cmd | status | 0=OK (disabled), 2=not found |
 
-**FAA1 logic:** Calls FC_RecalcBatchStates after deletion.
+**FAA1 logic:** Sets batch_state=2 (DISABLED). Calls FC_RecalcBatchStates after (may promote row back to ACTIVE if batch is in top 3 — cosmetic only, see "Zombie ACTIVE" in mechanisms doc).
 
 ---
 
@@ -226,7 +226,7 @@ Increment PTs usage counter and get the calculated next section. FAA1 validates 
 | Str | sPayload2 | Batch string |
 | Str | sMessage | Error text if status=2 |
 
-**FAA1 logic:** Validate batch_state = ACTIVE (reject DISABLED with error 13), validate age < 56 days, validate usage < max_sections, increment usage, calculate section = (start_sector + usage - 1) with wrap-around if > max_sections. Calls FC_RecalcBatchStates after increment.
+**FAA1 logic:** Validate batch_state = ACTIVE (reject DISABLED with error 13), validate age < expiry_days (configurable per type, default 56), validate usage < max_sections, increment usage, calculate section = (start_sector + usage - 1) with wrap-around if > max_sections. Calls FC_RecalcBatchStates after increment.
 
 ---
 
@@ -256,7 +256,7 @@ Get section data for a PTs without incrementing usage. Read-only query. Looks up
 
 ### CMD_REQUEST_NEW_PT (cmd_id = 9)
 
-FA130 requests a new PT after glass breakage. FAA1 stores as pending request for FA020 to discover.
+FA130 requests a new PT after glass breakage. FAA1 disables broken record (batch_state=2) and stores as pending request for FA020 to discover.
 
 **Who sends:** FA130 (operator presses "Request new PTs/PTc" on HMI)
 **When:** Glass broke in FA105, operator triggers manual PT request.
@@ -265,15 +265,22 @@ FA130 requests a new PT after glass breakage. FAA1 stores as pending request for
 |------|---------------|---------|
 | Cmd | pt_type | Type needed |
 | Cmd | pt_variant | 1=PTc, 2=PTs |
-| Cmd | nPayload1 | pt_id of broken roof (optional, for deletion) |
+| Cmd | nPayload1 | pt_id of broken roof (**mandatory** — operator must scan label first) |
 | Str | sPayload1 | Batch string (current at FA105/FA130) |
 
 | Area | Response Field | Content |
 |------|----------------|---------|
-| Cmd | status | 0=request queued, 1=deleted_only (batch mismatch), 2=ERR |
-| Cmd | nPayload1 | 1=pending created, 0=no pending (just deleted old entry) |
+| Cmd | status | 0=OK (both queued and disabled_only), 2=ERR |
+| Cmd | nPayload1 | 1=pending created (batch match), 0=no pending/disabled only (batch mismatch) |
+| Cmd | error_code | PT_NOT_FOUND (nPayload1=0 or not in table), ERR_PENDING_ALREADY_ACTIVE (different type+variant pending exists) |
+| Str | sMessage | 'SCAN_LABEL_FIRST' (nPayload1=0), 'PT_NOT_FOUND' (not in table), 'PENDING_ACTIVE' (error 14) |
 
-**FAA1 logic:** Compare batch_FA020 with batch_FA130. If match -> store pending. If mismatch -> delete old entry only. Pending auto-clears when matching PT is created.
+**FAA1 logic:**
+1. **Guard:** Reject if nPayload1=0 (error 2, SCAN_LABEL_FIRST) or not found in table (error 2, PT_NOT_FOUND).
+2. **Guard:** Reject if a different type+variant pending is already active (error 14).
+3. **Disable broken PT** by `pt_id` (nPayload1) → batch_state=2 (not EMPTY — preserve for traceability). FC_RecalcBatchStates NOT called (broken row stays DISABLED until replacement CMD_CREATE triggers recalc).
+4. **Compare batches:** If match → store pending request (FA020 will create replacement, which overwrites the disabled row). If mismatch → no pending (FA020 can't produce FA130's batch).
+5. **Auto-clear:** Pending clears when matching PTc/PTs is created.
 
 ---
 
@@ -307,6 +314,7 @@ Report current batch and state. Sent continuously by both FA020 and FA130. Also 
 | Cmd | nPayload2 | Pending pt_variant (1=PTc, 2=PTs) if Bit1 set |
 | Cmd | pt_type | Pending request pt_type (if Bit1 set) |
 | Str | sPayload1 | FA130's current batch string |
+| Str | sPayload2 | Pending request batch_string (if Bit1 set) |
 
 **Response (to FA130):**
 
@@ -339,7 +347,7 @@ Simple keepalive. Verifies coupler communication is working.
 |------|------|----------|-------------|
 | 0 | ERR_OK | | Success |
 | 1 | ERR_UNKNOWN_CMD | 'UNKNOWN_CMD' | cmd_id not recognized |
-| 2 | ERR_PT_NOT_FOUND | 'PT_NOT_FOUND' | pt_id does not exist in table |
+| 2 | ERR_PT_NOT_FOUND | 'PT_NOT_FOUND' or 'SCAN_LABEL_FIRST' | pt_id does not exist in table. Also: CMD_REQUEST_NEW_PT rejects if broken_pt_id is 0 ('SCAN_LABEL_FIRST') or not found ('PT_NOT_FOUND'). |
 | 3 | ERR_BATCH_NOT_FOUND | 'BATCH_NOT_FOUND' | Batch not in table for given type |
 | 4 | ERR_PTC_NOT_EXISTS | 'PTC_NOT_EXISTS' | Cannot create PTs: no PTc for this batch |
 | 5 | ERR_PTC_ALREADY_EXISTS | 'PTC_ALREADY_EXISTS' | PTc already exists for this batch+type |
@@ -351,4 +359,5 @@ Simple keepalive. Verifies coupler communication is working.
 | 11 | ERR_INVALID_VARIANT | 'INVALID_VARIANT' | pt_variant not 1 or 2 |
 | 12 | ERR_INVALID_TYPE | 'INVALID_TYPE' | pt_type not recognized |
 | 13 | ERR_PT_DISABLED | 'PT_DISABLED' | CMD_UPDATE_SECTIONS rejected: PTs batch not among 3 newest (DISABLED state) |
+| 14 | ERR_PENDING_ALREADY_ACTIVE | 'PENDING_ACTIVE' | CMD_REQUEST_NEW_PT rejected: a different type+variant pending already active |
 | 99 | ERR_INTERNAL | 'TABLE_FULL' | FAA1 internal error |

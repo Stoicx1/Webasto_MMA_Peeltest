@@ -91,12 +91,12 @@ The Peel Test system is a destructive quality testing process for the MMA produc
 | Häufigkeit Durchfahrt | PTs counter (finish line passes) |
 
 ### Rules
-- Store last 3 batch numbers per type (only new deliveries count, not rework)
-- When 4th batch arrives, oldest (longest unused) batch data is overwritten (both PTc and PTs rows)
+- Store last 7 batches per type (3 ACTIVE + 4 DISABLED for traceability; only new deliveries count, not rework)
+- When 8th batch arrives, oldest (by max batch_last_used_ts) is evicted by FAA1 (both PTc and PTs rows)
 - PTs entry only created when PTc already exists for that batch
-- PTs entries older than 56 days (configurable variable) are auto-deleted; the birth label number is displayed at FA130 HMI with a confirmation prompt to dispose of the roof
-- PTs entries where the finish line pass counter reaches the maximum (type-dependent = total number of sections) are also auto-deleted
-- PTs counter validation: if counter > total number of sections for that type, the PT is rejected at FA130
+- PTs entries older than 56 days (configurable per type) are REJECTED by FAA1 on CMD_UPDATE_SECTIONS (error PT_EXPIRED); FA130 HMI shows the birth label number with a confirmation prompt to dispose of the roof. Operator confirms, FA130 sends CMD_DELETE.
+- PTs entries where the finish line pass counter reaches the maximum (type-dependent = total number of sections) are also REJECTED (error PT_OVERUSED); same disposal prompt flow applies.
+- FAA1 does NOT auto-delete expired/overused entries — it rejects the request and leaves deletion to the client after operator confirmation.
 
 ---
 
@@ -105,7 +105,7 @@ The Peel Test system is a destructive quality testing process for the MMA produc
 ### FA20 (FEE - Creation)
 - Receives batch number from Hexin (from VDA4994 label)
 - Writes batch number as MES process value and into birth label / DMC
-- Maintains peeltest table: 4 types x last 3 batches each, with PTc and PTs rows
+- Maintains peeltest table: 4 types x 7 batches each (3 ACTIVE + 4 DISABLED), with PTc and PTs rows
 - Prints new PT birth label (for new PT only; **no** new label printed during rework re-entry)
 - Cleans prism surface
 - **PTc/PTs creation**: FA30, FA40, FA70, FA80 process the roof normally; FA90, FA100, FA105 are bypassed/passed through
