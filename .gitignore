@@ -1,0 +1,5 @@
+# Temp files
+.tmp_pptx*
+
+# Claude internal
+.claude/
